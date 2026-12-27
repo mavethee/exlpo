@@ -1,83 +1,39 @@
-# PS4 14.05 WebKit host (fork)
+# PS4 14.05 WebKit Host
 
-**Discord (help / chat / updates): https://discord.gg/vQj4yzU266**
+WebKit host for loading GoldHEN (`v2.4b19.3`) on PS4 firmware 14.05 from the console browser.
 
-Fork of [mansoor0x/exlpo](https://github.com/mansoor0x/exlpo).
-All exploit code and the original page are by **mansoor0x** (X: [@ZeroMan_1](https://x.com/ZeroMan_1)).
-The GoldHEN payload (`goldhen.bin`) is by **SiSTRo** (GoldHEN 2.4b19.3).
-All credit for the 14.05 chain goes to them.
+Fork of [`xiBryanZK/exlpo`](https://github.com/xiBryanZK/exlpo) (based on [`mansoor0x/exlpo`](https://github.com/mansoor0x/exlpo)).
 
-## Changes in this fork
+## Changes
 
-1. LOGSOCK blocking connect (speed fix)
-2. Kernel panic fix (sigprocmask on the 35 park workers)
+- `read64Eq` + `hbv32` (`Uint32Array`): replaced `HBV.getBigUint64(...) === 8n` in both marker-scan loops (`scanOne`, `take`) with 32-bit comparisons.
+- `safeBigInt`, `__SH8`, `__MASK8`: skipped redundant `BigInt(...)` calls in `RW.write64` and both `put64b` helpers, replaced `BigInt(8 * i)` shifts with prebuilt constants.
+- `zR`: incremented `big += 8n` and passed `0n` instead of `addr + BigInt(zi)` and `0` each iteration (plus `write64LE` and `zeroRange64` helpers).
+- `hx`, `hexRead64LE`: replaced `.toString(16)` loops with a 256-entry hex table (`__HEX`) and `substr`/`parseInt` loops with `charCodeAt` bit shifts.
+- `trigArr`, `trigCode`: cached single-char `measureText` strings instead of calling `String.fromCharCode` each trigger.
+- `doSys`, `qWrite64Code`: cached gadget/tail constants and syscall stubs (`__CH_DC`), wrote `doSys` chains through a reused `BigUint64Array` view (`__CH_B64`), reused `__W64_BASE`.
+- `RW.readBytes`, `RW.writeBytes`: only updated the 4 GB `DataView` window on boundary crossings instead of per byte.
+- `plog`, `swarm`: early-returned in `plog` before DOM lookups when progress did not advance; hoisted `mode === 2` and dropped a duplicate `setUint32(204, 0, true)` in `swarm`.
+- Dropped per-line `/result` beacons (kept end-of-run beacons), removed `?auto=1`, deleted unused `netlify-hud.js`, formatted `index.html`.
 
-### 1. LOGSOCK blocking connect (speed fix)
+## Usage & hosting
 
-In `index.html`, right after `X1408S-PARKS`, the page opens a socket and calls a
-blocking `connect()` to the hardcoded address `192.168.0.111:1992`:
+Serve the folder over HTTP/HTTPS (GitHub Pages or a local LAN server), open `index.html` in the PS4 14.05 browser, and press **START**.
 
-```js
-// before (upstream)
-RW.write8(SADDR+2n,0x07); RW.write8(SADDR+3n,0xc8);              // port 1992
-RW.write8(SADDR+4n,192); RW.write8(SADDR+5n,168); RW.write8(SADDR+6n,0); RW.write8(SADDR+7n,111); // 192.168.0.111
+## Files
+
+```text
+exlpo/
+├── index.html       # UI, log output, and 14.05 exploit chain
+├── rpc_worker.js    # Web Worker RPC helper
+├── goldhen.bin      # GoldHEN v2.4b19.3 payload
+├── f.ttf            # Font loaded at startup
+└── README.md
 ```
 
-On any network where that address does not answer, the `connect()` waits for the
-TCP timeout (minutes). That stalls the chain right after `X1408S-PARKS`, so the
-GoldHEN activation takes minutes instead of seconds.
+## Credits
 
-Fix (now): point it to a closed loopback port, so `connect()` fails immediately
-with `ECONNREFUSED` and the chain keeps going with no wait:
-
-```js
-RW.write8(SADDR+2n,0x00); RW.write8(SADDR+3n,0x01);              // port 1
-RW.write8(SADDR+4n,127); RW.write8(SADDR+5n,0); RW.write8(SADDR+6n,0); RW.write8(SADDR+7n,1); // 127.0.0.1
-```
-
-The return value of that `connect()` is not used; the chain later uses fd 3.
-Result: GoldHEN loads much faster (`PARKS -> LOGSOCK -> SETUP -> PREFILL` with no delay).
-
-Tested on PS4 14.05.
-
-### 2. Kernel panic fix (sigprocmask on the 35 park workers)
-
-During the DCE race (`/dev/dce` ioctl `0xC0588212`), each park worker calls `op=0`
-and can end up sleeping in `msleep("dceffmmi", pri=0x1000, 100)` at `0x51C82A`.
-If that sleep is interrupted by a signal (`EINTR`/`ERESTART`) after `op=1` from rig2
-already unlinked the same object, the error path takes the NULL deref at `0x50ECE9`
-(`mov rax, [rax+0x628]` with `rax=0`) -> kernel panic / console shuts down.
-
-Fix: block all signals with `sigprocmask` (syscall 340, `SIG_SETMASK=3`, 16 x `0xff`)
-prefixed right before the `op=0` ioctl in each of the 35 park worker chains.
-
-Notes:
-- This fixes the most common shutdown cause only. Kernel panics can still happen
-  (other causes were not fixed).
-- Tested on PS4 14.05 (base model). Not tested on PS4 Pro.
-- In 10 attempts, 8 worked on the first try.
-
-### 3. Speedups (pre-race only)
-
-Only the phases before the DCE race were optimized; `doRace`, the 35-park sigprocmask,
-QMODE/GETSOCK and STAGE14 are byte-identical to the build above.
-
-- **MC-ENUM batched**: `mincore()` runs in batches of 48 probes per ROP trigger instead of
-  one syscall per page (~500 ms -> ~80 ms; runs 2x for the marker scans + once over
-  the 18432 pages for the 36 park workers: ~1.2 s -> ~0.2 s).
-- **Marker scan (w1/w2)**: socket readability check (`write()` return == 8, stored in RES)
-  and the JS page read are interleaved in batches of 16 pages, so the page is read right
-  after being checked; page searched with `Uint32Array.indexOf(sLo)`. scan w2: ~1.77 s -> ~0.12 s.
-- **Park marker scan**: same interleaved batch scheme (before: 1.18 s enum + 1.07 s scan -> 0.61 s total).
-- **Gadget scan**: fast path with the known WebKit 14.05 offsets when a byte check passes
-  (~440 ms -> ~10 ms); falls back to the original full module search otherwise.
-
-Measured on the same console (PS4 Fat/Slim, 14.05): IFRAME -> race went from ~7.95 s to
-~2.73 s (~65% less time, ~2.9x faster). Total scan times vary a bit per boot with the
-number of mapped pages.
-
-## f.ttf
-
-Upstream repository does not include `f.ttf` (it 404s on the original GitHub Pages).
-A copy from the distributed site is added here so the page works when self-hosted.
-If you are the author and want it removed, open an issue.
+- Original 14.05 exploit chain and page: **mansoor0x** ([mansoor0x/exlpo](https://github.com/mansoor0x/exlpo) · [@ZeroMan_1](https://x.com/ZeroMan_1))
+- `LOGSOCK` fix, `sigprocmask` park-worker fix, pre-race speedups, GoldHEN `v2.4b19.3` update & `f.ttf`: **xiBryanZK** ([xiBryanZK/exlpo](https://github.com/xiBryanZK/exlpo))
+- GoldHEN payload (`v2.4b19.3`): **SiSTRo**
+- JS changes & cleanup: **mavethee** ([mavethee/exlpo](https://github.com/mavethee/exlpo))
